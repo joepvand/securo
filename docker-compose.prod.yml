@@ -41,7 +41,7 @@ x-backend-env: &backend-env
   PLUGGY_WEBHOOK_SECRET: ${PLUGGY_WEBHOOK_SECRET:-}
   PLUGGY_WEBHOOK_SECRET_PREVIOUS: ${PLUGGY_WEBHOOK_SECRET_PREVIOUS:-}
   ENABLE_BANKING_APP_ID: ${ENABLE_BANKING_APP_ID:-}
-  ENABLE_BANKING_PRIVATE_KEY_FILE: ${ENABLE_BANKING_PRIVATE_KEY_FILE:-/app/secrets/enable_banking_private.pem}
+  ENABLE_BANKING_PRIVATE_KEY_FILE: ${ENABLE_BANKING_PRIVATE_KEY_FILE:-/app/secrets/enablebanking.pem}
   ENABLE_BANKING_API_URL: ${ENABLE_BANKING_API_URL:-https://api.enablebanking.com}
   ENABLE_BANKING_OAUTH_REDIRECT_URI: ${ENABLE_BANKING_OAUTH_REDIRECT_URI:-}
   SIMPLEFIN_ENABLED: ${SIMPLEFIN_ENABLED:-false}
@@ -112,9 +112,8 @@ x-backend-env: &backend-env
   STORAGE_S3_SECRET_KEY: ${STORAGE_S3_SECRET_KEY:-}
   STORAGE_S3_SESSION_TOKEN: ${STORAGE_S3_SESSION_TOKEN:-}
   AGENTS_KNOWLEDGE_STORAGE_PATH: /app/data/agent_knowledge
-  # Agents/LLM feature, opt-in. Off by default so existing users pay
-  # zero cost. Run `docker compose -f docker-compose.prod.yml --profile
-  # agents up` after enabling.
+  # Agents/LLM feature, opt-in. Set AGENTS_ENABLED=true in Coolify to turn it
+  # on; the mcp-server service below always runs in this Coolify setup.
   AGENTS_ENABLED: ${AGENTS_ENABLED:-false}
   AGENTS_BUILTIN_MCP_URL: ${AGENTS_BUILTIN_MCP_URL:-http://mcp-server:8765/mcp}
   AGENTS_EXTRA_MCP_SERVERS: ${AGENTS_EXTRA_MCP_SERVERS:-}
@@ -182,10 +181,11 @@ x-backend-base: &backend-base
     db: { condition: service_healthy }
     redis: { condition: service_healthy }
     migrate: { condition: service_completed_successfully }
-  # `z` lets containers read the host folders on SELinux hosts (Fedora, RHEL)
-  # by relabelling them; elsewhere it does nothing.
   volumes:
-    - ./secrets:/app/secrets:ro,z
+    # Coolify: secrets live on the server, outside Git. Holds enablebanking.pem
+    # and is shared read-only by every backend-type service (backend, workers,
+    # beat, migrate, mcp-server).
+    - /data/coolify/secrets/securo:/app/secrets:ro
     - attachments:/app/data/attachments
     # Managed/scheduled backup ZIPs are written inside containers to /app/data/backups.
     # Set BACKUP_HOST_PATH to expose that internal directory wherever you want on
@@ -248,11 +248,10 @@ services:
 
   backend:
     <<: *backend-base
-    volumes:
-      - type: bind
-        source: /data/coolify/secrets/securo/enablebanking.pem
-        target: /app/secrets/enablebanking.pem
-        read_only: true
+    # No `volumes:` here on purpose: YAML merge is shallow, so a list here
+    # would replace the anchor's volumes instead of adding to them.
+    # No `ports:` either: Coolify's own dashboard uses host port 8000, and
+    # nginx reaches the backend over the Docker network.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
       interval: 5s
@@ -265,8 +264,9 @@ services:
 
   frontend:
     image: ghcr.io/securo-finance/securo-frontend:latest
-    ports:
-      - "${FRONTEND_PORT:-3000}:8080"
+    # No `ports:`: Coolify's proxy routes to the container over the Docker
+    # network. Set the domain in Coolify as https://securo.example.com:8080
+    # (nginx listens on 8080 inside the container).
     environment:
       BACKEND_URL: http://backend:8000
       FRONTEND_URL: http://localhost:3000
@@ -315,21 +315,16 @@ services:
     <<: *backend-base
     command: celery -A app.worker beat --loglevel=info
 
-  # Optional: Securo built-in MCP server. Only starts under the `agents`
-  # profile (`docker compose -f docker-compose.prod.yml --profile agents up`).
-  # Reuses the backend image, just runs a different uvicorn entry point.
-  # Modular by design: users not using the agents feature pay zero cost.
-  #
-  # The port is published on the host (127.0.0.1 by default) so external
-  # agents (Claude Desktop, n8n, custom clients) can reach it after
-  # minting a token from the UI. JWT auth is always required. Override
-  # AGENTS_MCP_EXTERNAL_HOST_PORT to e.g. "0.0.0.0:8765" to expose to LAN.
+  # Securo built-in MCP server, used by the in-app agents and by external MCP
+  # clients (bots, Claude Desktop, n8n) with a token minted in the UI under
+  # Agents > Connections > External MCP access. JWT auth is always required.
+  # Coolify: no profile (Coolify doesn't start profiled services) and no host
+  # port. Same-server clients use http://mcp-server:8765/mcp; for outside
+  # clients give this service a domain in Coolify, e.g.
+  # https://securo-mcp.example.com:8765
   mcp-server:
     <<: *backend-base
-    profiles: [agents]
     command: uvicorn mcp_server.main:app --host 0.0.0.0 --port 8765
-    ports:
-      - "${AGENTS_MCP_EXTERNAL_HOST_PORT:-127.0.0.1:8765}:8765"
 
   # Optional: plugins with code. Only start under the `plugins` profile
   # (`docker compose -f docker-compose.prod.yml --profile plugins up`, with
