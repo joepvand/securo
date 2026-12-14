@@ -248,6 +248,11 @@ services:
 
   backend:
     <<: *backend-base
+    volumes:
+      - type: bind
+        source: /data/coolify/secrets/securo/enablebanking.pem
+        target: /app/secrets/enablebanking.pem
+        read_only: true
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
       interval: 5s
